@@ -149,7 +149,7 @@ int physrw_pte_physaccess_mapped(uint64_t pa, uint64_t size, kernel_map_accessor
 
 int physrw_pte_handoff(pid_t pid, uint64_t *asidPtr)
 {
-	if (!pid) return -1;
+	if (!pid || !asidPtr) return -1;
 
 	uint64_t proc = proc_find(pid);
 	if (!proc) return -2;
@@ -173,9 +173,16 @@ int physrw_pte_handoff(pid_t pid, uint64_t *asidPtr)
 
 		// Map in the magic page table at MAGIC_PT_ADDRESS
 		uint64_t leafLevel = PMAP_TT_L2_LEVEL;
-		uint64_t magicPT = vtophys_lvl(ttep, MAGIC_PT_ADDRESS, &leafLevel, NULL);
-		if (!magicPT) { ret = -7; break; }
-		physwrite64(magicPT, magicPT | PERM_TO_PTE(PERM_KRW_URW) | PTE_NON_GLOBAL | PTE_OUTER_SHAREABLE | PTE_LEVEL3_ENTRY);
+		uint64_t l2EntryPA = 0;
+		uint64_t magicPT = vtophys_lvl(ttep, MAGIC_PT_ADDRESS, &leafLevel, &l2EntryPA);
+		uint64_t l2Entry = l2EntryPA ? physread64(l2EntryPA) : 0;
+		if (!magicPT || leafLevel != PMAP_TT_L2_LEVEL ||
+		    (l2Entry & 3) != (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE) ||
+		    (l2Entry & ARM_TTE_TABLE_MASK) != magicPT) { ret = -7; break; }
+		if (physwrite64(magicPT, magicPT | PERM_TO_PTE(PERM_KRW_URW) | PTE_NON_GLOBAL | PTE_OUTER_SHAREABLE | PTE_LEVEL3_ENTRY) != 0) {
+			ret = -10;
+			break;
+		}
 
 		// Map in the pmap at MAGIC_PT_ADDRESS+vm_real_kernel_page_size
 		uint64_t asid = pmap + (koffsetof(pmap, sw_asid) ?: koffsetof(pmap, asid));
@@ -183,7 +190,10 @@ int physrw_pte_handoff(pid_t pid, uint64_t *asidPtr)
 		uint64_t asid_page_pa = kvtophys(asid_page);
 		uint64_t asid_pageoff = asid & vm_real_kernel_page_mask;
 		*asidPtr = (uint64_t)(MAGIC_PT_ADDRESS + vm_real_kernel_page_size + asid_pageoff);
-		physwrite64(magicPT+8, asid_page_pa | PERM_TO_PTE(PERM_KRW_URW) | PTE_NON_GLOBAL | PTE_OUTER_SHAREABLE | PTE_LEVEL3_ENTRY);
+		if (physwrite64(magicPT+8, asid_page_pa | PERM_TO_PTE(PERM_KRW_URW) | PTE_NON_GLOBAL | PTE_OUTER_SHAREABLE | PTE_LEVEL3_ENTRY) != 0) {
+			ret = -11;
+			break;
+		}
 
 		if (getpid() == pid) {
 			flush_tlb();
@@ -199,7 +209,12 @@ int libjailbreak_physrw_pte_init(bool receivedHandoff, uint64_t asidPtr)
 	if (pthread_mutex_init(&gLock, NULL) != 0) return -8;
 
 	if (!receivedHandoff) {
-		physrw_pte_handoff(getpid(), (uint64_t *)&gAsid);
+		int handoff_result = physrw_pte_handoff(getpid(), (uint64_t *)&gAsid);
+		if (handoff_result != 0) {
+			gAsid = NULL;
+			pthread_mutex_destroy(&gLock);
+			return handoff_result;
+		}
 	}
 	else {
 		gAsid = (void *)asidPtr;
