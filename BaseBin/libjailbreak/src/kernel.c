@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include <stdbool.h>
+#include <stdio.h>
 #include "primitives.h"
 #include "info.h"
 #include "util.h"
@@ -299,8 +300,20 @@ void kauth_cred_drop(uint64_t ucred)
 int pmap_cs_allow_invalid(uint64_t pmap)
 {
 	if (!host_is_arm64e()) return -1;
+	if ((pmap >> 48) != 0xffff || (pmap & 7) != 0) {
+		printf("ERROR: pmap_cs_allow_invalid: invalid pmap pointer %#llx\n", pmap);
+		return -1;
+	}
 	if (koffsetof(pmap, txm_address_space)) {
-		uint64_t txm_address_space = kread_ptr(pmap + koffsetof(pmap, txm_address_space));
+		uint64_t raw = kread64(pmap + koffsetof(pmap, txm_address_space));
+		if (raw == 0) {
+			raw = kread64(pmap + koffsetof(pmap, txm_address_space));
+		}
+		uint64_t txm_address_space = UNSIGN_PTR(raw);
+		if ((txm_address_space >> 48) != 0xffff || (txm_address_space & 7) != 0) {
+			printf("ERROR: pmap_cs_allow_invalid: invalid txm_address_space %#llx (raw %#llx)\n", txm_address_space, raw);
+			return -1;
+		}
 		kwrite8(txm_address_space + koffsetof(TXMAddressSpace, allowsInvalidCode), true);
 	}
 	else if (koffsetof(pmap, wx_allowed)) {
